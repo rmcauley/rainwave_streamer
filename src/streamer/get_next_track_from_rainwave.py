@@ -46,7 +46,12 @@ async def get_next_track_from_rainwave(sid: int) -> TrackInfo:
                     raise Exception("Malformed replay_gain in backend response!")
 
                 replay_gain_str = metadata[replay_gain_start:replay_gain_end]
-                gain_db = float(replay_gain_str.removesuffix(" dB"))
+                if replay_gain_str.strip().lower() in ("", "none"):
+                    logging.warning(
+                        "No replay_gain for %s; using default %.1f dB.", path, gain_db
+                    )
+                else:
+                    gain_db = float(replay_gain_str.removesuffix(" dB"))
             except Exception as e:
                 logging.error("Could not read replay_gain information.", exc_info=e)
             track_info = TrackInfo(path=path, gain_db=gain_db)

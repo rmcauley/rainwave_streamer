@@ -1,4 +1,5 @@
 import asyncio
+import faulthandler
 import logging
 import time
 import tracemalloc
@@ -8,7 +9,11 @@ from threading import Event, Thread
 
 import psutil
 
-from streamer.audio_pipeline import AudioPipeline, AudioPipelineGracefulShutdownError
+from streamer.audio_pipeline import (
+    AudioPipeline,
+    AudioPipelineGracefulShutdownError,
+    AudioPipelineStalledError,
+)
 from streamer.sinks.sink import AudioSinkConstructor
 from streamer.track_decoders.track_decoder import (
     AudioTrackDecoderConstructor,
@@ -22,6 +27,8 @@ from streamer.stream_config import StreamConfig
 
 memory_log_interval_seconds = 30.0
 bytes_per_mebibyte = 1024 * 1024
+# No audio frames produced for this long means the decode side is wedged.
+pipeline_stall_timeout_seconds = 60.0
 tracemalloc_frames = 25
 
 
@@ -166,6 +173,14 @@ async def stream_forever(
                 log_memory_usage(pipeline)
             if worker_error:
                 raise worker_error[0]
+            if not performance_test:
+                idle_seconds = time.monotonic() - pipeline.last_progress
+                if idle_seconds > pipeline_stall_timeout_seconds:
+                    logging.error("Pipeline stalled; dumping all thread stacks.")
+                    faulthandler.dump_traceback(all_threads=True)
+                    raise AudioPipelineStalledError(
+                        f"No audio produced for {idle_seconds:.0f}s."
+                    )
             await asyncio.sleep(1)
 
         if worker_error:

@@ -10,7 +10,7 @@ User=rainwave
 Group=www-data
 WorkingDirectory=/home/rainwave/streamer
 ExecStart=/home/rainwave/.local/bin/uv run python src/main.py --sid %i
-Restart=on-failure
+Restart=always
 RestartSec=5
 
 [Install]

@@ -18,9 +18,7 @@ from streamer.track_decoders.track_decoder import (
 from streamer.sinks.sink import (
     AudioSinkConstructor,
 )
-from streamer.encoder_senders.encoder_sender import (
-    EncoderSender,
-)
+from streamer.output_channel import OutputChannel
 from streamer.encoder_senders.ffmpeg_subprocess_encoder import (
     FfmpegSubprocessEncoderSender,
 )
@@ -43,6 +41,10 @@ class AudioPipelineGracefulShutdownError(Exception):
     pass
 
 
+class AudioPipelineStalledError(Exception):
+    pass
+
+
 class AudioPipeline:
     def __init__(
         self,
@@ -57,7 +59,9 @@ class AudioPipeline:
         self._config = config
         self._realtime_start = time.monotonic()
         self._realtime_samples_sent = 0
-        self._encoders: list[EncoderSender] = []
+        self._outputs: list[OutputChannel] = []
+        # Updated whenever audio moves; stream_forever uses it as a watchdog.
+        self.last_progress = time.monotonic()
         self._get_next_track_from_rainwave = get_next_track_from_rainwave
         self._mark_track_invalid_on_rainwave = mark_track_invalid_on_rainwave
         self._should_stop = should_stop
@@ -68,29 +72,44 @@ class AudioPipeline:
         self.track_change_counter = 0
 
         try:
-            self._encoders.append(
-                GstreamerEncoderSender(config, "mp3", server_connector, should_stop)
-            )
-            self._encoders.append(
-                FfmpegSubprocessEncoderSender(
-                    config, "ogg", server_connector, should_stop
-                )
-            )
+            for output in (
+                OutputChannel(
+                    "mp3",
+                    lambda: GstreamerEncoderSender(
+                        config, "mp3", server_connector, should_stop
+                    ),
+                    should_stop,
+                    block_when_full=performance_test,
+                ),
+                OutputChannel(
+                    "ogg",
+                    lambda: FfmpegSubprocessEncoderSender(
+                        config, "ogg", server_connector, should_stop
+                    ),
+                    should_stop,
+                    block_when_full=performance_test,
+                ),
+            ):
+                self._outputs.append(output)
+                output.start()
         except Exception:
-            for encoder in reversed(self._encoders):
-                encoder.close()
+            for output in reversed(self._outputs):
+                output.close()
             raise
 
     def _encode_frame(self, frame: TrackFrame, realtime_wait: bool) -> None:
         self._raise_if_shutting_down()
+        self.last_progress = time.monotonic()
 
         if frame.samples <= 0:
             return
         if not self._performance_test and realtime_wait:
             self._realtime_wait(frame.samples)
 
-        for encoder in self._encoders:
-            encoder.encode_and_send(frame.buffer)
+        # Non-blocking: each output has its own thread and queue, so one dead
+        # output can't stall the decoder or the other output.
+        for output in self._outputs:
+            output.submit(frame.buffer)
 
     def _raise_if_shutting_down(self) -> None:
         if self._should_stop():
@@ -198,8 +217,8 @@ class AudioPipeline:
                 return
             self._closed = True
 
-        for encoder in self._encoders:
-            encoder.close()
+        for output in self._outputs:
+            output.close()
 
     #########################################################################
     # Beware: below is AI slop territory

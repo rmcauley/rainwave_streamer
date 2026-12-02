@@ -1,10 +1,14 @@
 import argparse
 import asyncio
+import faulthandler
 import logging
+import os
+import signal
 import sys
 from typing import Sequence
 
 import cache
+from streamer.audio_pipeline import AudioPipelineStalledError
 from streamer.sinks.gstreamer_sink import GstreamerSink
 from streamer.sinks.null_sink import NullSink
 from streamer.stream_config import StreamConfig
@@ -43,6 +47,10 @@ def _build_null_stream_config(sid: int) -> StreamConfig:
 
 async def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
+
+    # `kill -USR1 <pid>` dumps every thread's stack to stderr (the journal).
+    faulthandler.enable()
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
 
     await cache.connect()
 
@@ -86,6 +94,11 @@ async def main(argv: Sequence[str] | None = None) -> int:
         )
     except KeyboardInterrupt:
         pass
+    except AudioPipelineStalledError:
+        logging.exception("Streamer stalled; exiting so systemd can restart it.")
+        logging.shutdown()
+        # Wedged native threads can block a normal interpreter shutdown.
+        os._exit(1)
     except Exception:
         logging.exception("Streamer crashed.")
         raise
