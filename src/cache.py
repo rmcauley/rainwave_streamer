@@ -23,7 +23,6 @@ async def _build_emcache_client(host: str, port: int) -> emcache.Client:
 
 async def connect() -> None:
     global client
-    global ratings_client
 
     if client:
         return
@@ -64,4 +63,4 @@ async def cache_set_station(
 
 
 async def cache_get_station(sid: int, key: str) -> Any:
-    return cache_get(f"sid{sid}_{key}")
+    return await cache_get(f"sid{sid}_{key}")

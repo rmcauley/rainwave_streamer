@@ -6,13 +6,17 @@ from streamer.encoder_senders.encoder_sender import (
     EncoderSender,
     EncoderSenderEncodeError,
 )
+from streamer.gst_utils import (
+    disable_tag_metadata,
+    drain_bus_messages,
+    message_poll_interval_buffers,
+)
 from streamer.sinks.sink import AudioSinkConstructor
 from streamer.stream_config import (
     ShouldStopFn,
     StreamConfig,
     SupportedFormats,
     mp3_bitrate_approx,
-    opus_bitrate_approx,
     channels,
     sample_rate,
 )
@@ -22,7 +26,6 @@ import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import Gst
 
-message_poll_interval_buffers = 16
 encoder_buffer_target_ms = 250
 
 
@@ -46,6 +49,10 @@ class GstreamerEncoderSender(EncoderSender):
         connector: AudioSinkConstructor,
         should_stop: ShouldStopFn,
     ) -> None:
+        if format != "mp3":
+            raise EncoderSenderEncodeError(
+                f"GstreamerEncoderSender only encodes mp3, not {format}."
+            )
         super().__init__(config, format, connector, should_stop)
         self._closed = False
         self._close_lock = Lock()
@@ -140,31 +147,6 @@ class GstreamerEncoderSender(EncoderSender):
             )
         return element
 
-    def _disable_tag_metadata(self, element: Any) -> None:
-        """Disable any tag metadata on a GStreamer element.
-
-        The previous implementation performed a runtime ``isinstance`` check
-        against ``Gst.TagSetter`` which is a ``Protocol`` in the GObject
-        Introspection bindings.  ``Protocol`` types are not runtime
-        checkable unless they are marked ``@runtime_checkable``.  After a
-        GStreamer upgrade this caused type‑checker errors (``mypy`` and
-        Pylance).  Instead of using ``isinstance`` we now perform an
-        attribute‑based check to determine whether the element implements
-        the ``TagSetter`` interface.
-
-        The methods ``reset_tags`` and ``set_tag_merge_mode`` are the only
-        ones we require, so we check for their presence before calling
-        them.  This approach works with any element that implements the
-        ``TagSetter`` protocol (including future GStreamer releases) and
-        satisfies the type checker.
-        """
-        if not (
-            hasattr(element, "reset_tags") and hasattr(element, "set_tag_merge_mode")
-        ):
-            return
-        # Keep only local (empty) tags so upstream metadata is never forwarded.
-        element.reset_tags()
-        element.set_tag_merge_mode(Gst.TagMergeMode.KEEP_ALL)
 
     def _build_pipeline(self, format: SupportedFormats) -> Any:
         pipeline = Gst.Pipeline.new(f"gstreamer-encoder-{format}")
@@ -182,8 +164,7 @@ class GstreamerEncoderSender(EncoderSender):
         )
         raw_bytes_per_second = sample_rate * channels * 4
         encoder_buffer_target_seconds = encoder_buffer_target_ms / 1000.0
-        encoded_kbps = mp3_bitrate_approx if format == "mp3" else opus_bitrate_approx
-        encoded_bytes_per_second = int((encoded_kbps * 1000) / 8)
+        encoded_bytes_per_second = int((mp3_bitrate_approx * 1000) / 8)
         encoded_max_bytes = max(
             2048, int(encoded_bytes_per_second * encoder_buffer_target_seconds)
         )
@@ -206,46 +187,19 @@ class GstreamerEncoderSender(EncoderSender):
         pipeline.add(audioconvert)
         pipeline.add(appsink)
 
-        if format == "mp3":
-            encoder = self._make_gst_element("lamemp3enc", "encoder")
-            self._disable_tag_metadata(encoder)
-            encoder.set_property("target", "quality")
-            encoder.set_property("quality", 7.0)
-            encoder.set_property("bitrate", mp3_bitrate_approx)
-            pipeline.add(encoder)
-
-            if not appsrc.link(audioconvert):
-                raise EncoderSenderEncodeError("Failed to link appsrc -> audioconvert.")
-            if not audioconvert.link(encoder):
-                raise EncoderSenderEncodeError(
-                    "Failed to link audioconvert -> lamemp3enc."
-                )
-            if not encoder.link(appsink):
-                raise EncoderSenderEncodeError("Failed to link lamemp3enc -> appsink.")
-            return pipeline
-
-        encoder = self._make_gst_element("opusenc", "encoder")
-        muxer = self._make_gst_element("oggmux", "mux")
-        self._disable_tag_metadata(encoder)
-        self._disable_tag_metadata(muxer)
-        muxer.set_property("skeleton", False)
-        encoder.set_property("bitrate-type", "vbr")
-        encoder.set_property("bitrate", opus_bitrate_approx * 1000)
-        encoder.set_property("audio-type", "generic")
-        encoder.set_property("complexity", 10)
-        encoder.set_property("bandwidth", "fullband")
+        encoder = self._make_gst_element("lamemp3enc", "encoder")
+        disable_tag_metadata(encoder)
+        encoder.set_property("target", "quality")
+        encoder.set_property("quality", 7.0)
+        encoder.set_property("bitrate", mp3_bitrate_approx)
         pipeline.add(encoder)
-        pipeline.add(muxer)
 
         if not appsrc.link(audioconvert):
             raise EncoderSenderEncodeError("Failed to link appsrc -> audioconvert.")
         if not audioconvert.link(encoder):
-            raise EncoderSenderEncodeError("Failed to link audioconvert -> opusenc.")
-        if not encoder.link(muxer):
-            raise EncoderSenderEncodeError("Failed to link opusenc -> oggmux.")
-        if not muxer.link(appsink):
-            raise EncoderSenderEncodeError("Failed to link oggmux -> appsink.")
-
+            raise EncoderSenderEncodeError("Failed to link audioconvert -> lamemp3enc.")
+        if not encoder.link(appsink):
+            raise EncoderSenderEncodeError("Failed to link lamemp3enc -> appsink.")
         return pipeline
 
     def _get_required_element(self, name: str) -> Any:
@@ -287,18 +241,10 @@ class GstreamerEncoderSender(EncoderSender):
             self._encode_pushes_since_poll = 0
             self._appsink_pulls_since_poll = 0
 
-        message_types = Gst.MessageType.ERROR | Gst.MessageType.EOS
-        while True:
-            msg = bus.timed_pop_filtered(0, message_types)
-            if msg is None:
-                return
-            if msg.type == Gst.MessageType.ERROR:
-                err, debug = msg.parse_error()
-                raise EncoderSenderEncodeError(
-                    f"GStreamer encode error: {err} (debug: {debug})"
-                )
-            if msg.type == Gst.MessageType.EOS:
-                return
+        def on_error(description: str) -> None:
+            raise EncoderSenderEncodeError(f"GStreamer encode error: {description}")
+
+        drain_bus_messages(bus, on_error, lambda: None)
 
     def _raise_if_worker_failed(self) -> None:
         with self._worker_error_lock:

@@ -17,7 +17,6 @@ from streamer.stream_config import (
     SupportedFormats,
     sample_rate,
     channels,
-    mp3_bitrate_approx,
     opus_bitrate_approx,
 )
 import gi
@@ -27,7 +26,7 @@ from gi.repository import Gst
 
 
 class FfmpegSubprocessEncoderSender(EncoderSender):
-    _codec_name: Literal["mp3", "opus"]
+    _codec_name: Literal["opus"]
     _process: subprocess.Popen[bytes]
     _stdout_thread: Thread | None
     _stderr_thread: Thread | None
@@ -47,11 +46,15 @@ class FfmpegSubprocessEncoderSender(EncoderSender):
         connector: AudioSinkConstructor,
         should_stop: ShouldStopFn,
     ) -> None:
+        if format != "ogg":
+            raise EncoderSenderEncodeError(
+                f"FfmpegSubprocessEncoderSender only encodes ogg, not {format}."
+            )
         self._config = config
         self._format = format
         self._should_stop = should_stop
         self._mount_path = f"{config.stream_filename}.{format}"
-        self._codec_name = "mp3" if format == "mp3" else "opus"
+        self._codec_name = "opus"
         self._pipe_output = connector is NullSink
         self._conn = connector(config, format) if self._pipe_output else None
         self._closed = False
@@ -62,7 +65,7 @@ class FfmpegSubprocessEncoderSender(EncoderSender):
         self._stdout_thread = None
         self._stderr_thread = None
         try:
-            self._process = self._start_ffmpeg_process(self._codec_name)
+            self._process = self._start_ffmpeg_process()
             if self._pipe_output:
                 self._stdout_thread = Thread(
                     target=self._stdout_worker,
@@ -96,9 +99,7 @@ class FfmpegSubprocessEncoderSender(EncoderSender):
         encoded_mount = quote(mount, safe="/")
         return f"icecast://source@{host}:{self._config.port}/{encoded_mount}"
 
-    def _start_ffmpeg_process(
-        self, codec_name: Literal["mp3", "opus"]
-    ) -> subprocess.Popen[bytes]:
+    def _start_ffmpeg_process(self) -> subprocess.Popen[bytes]:
         cmd = [
             "ffmpeg",
             "-hide_banner",
@@ -117,39 +118,27 @@ class FfmpegSubprocessEncoderSender(EncoderSender):
             "-1",
         ]
 
-        output_format = "mp3" if codec_name == "mp3" else "ogg"
-        content_type = "audio/mpeg" if codec_name == "mp3" else "audio/ogg"
+        output_format = "ogg"
+        content_type = "audio/ogg"
 
-        if codec_name == "mp3":
-            cmd.extend(
-                [
-                    "-c:a",
-                    "libmp3lame",
-                    "-q:a",
-                    "7",
-                    "-b:a",
-                    f"{mp3_bitrate_approx}k",
-                ]
-            )
-        else:
-            cmd.extend(
-                [
-                    "-c:a",
-                    "libopus",
-                    "-b:a",
-                    f"{opus_bitrate_approx}k",
-                    "-vbr",
-                    "on",
-                    "-application",
-                    "audio",
-                    "-frame_duration",
-                    "20",
-                    "-compression_level",
-                    "10",
-                    "-cutoff",
-                    "20000",
-                ]
-            )
+        cmd.extend(
+            [
+                "-c:a",
+                "libopus",
+                "-b:a",
+                f"{opus_bitrate_approx}k",
+                "-vbr",
+                "on",
+                "-application",
+                "audio",
+                "-frame_duration",
+                "20",
+                "-compression_level",
+                "10",
+                "-cutoff",
+                "20000",
+            ]
+        )
 
         cmd.extend(["-f", output_format])
 

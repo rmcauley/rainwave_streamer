@@ -59,6 +59,8 @@ class OutputChannel:
         self._block_when_full = block_when_full
         self._queue: queue.Queue[Any] = queue.Queue(maxsize=queue_max_frames)
         self._closed = threading.Event()
+        # Guards self._generation against close() racing a restart.
+        self._lock = threading.Lock()
         self._generation: _Generation | None = None
         self._supervisor: threading.Thread | None = None
         self._dropped_frames = 0
@@ -66,8 +68,10 @@ class OutputChannel:
         self.restart_count = 0
 
     def start(self) -> None:
-        # The first build is synchronous so startup problems (bad password,
-        # Icecast unreachable) still fail fast and are visible to systemd.
+        # The first build is synchronous, so local problems (missing plugin or
+        # ffmpeg binary) fail fast. Connecting to Icecast happens
+        # asynchronously inside the encoder, so a bad password or unreachable
+        # server shows up later and is handled by the supervisor's restarts.
         self._generation = self._build_generation()
         self._supervisor = threading.Thread(
             target=self._supervise, daemon=True, name=f"OutputSupervisor-{self.name}"
@@ -76,7 +80,7 @@ class OutputChannel:
 
     def submit(self, buffer: Any) -> None:
         if self._block_when_full:
-            while not self._closed.is_set():
+            while not self._closed.is_set() and not self._should_stop():
                 try:
                     self._queue.put(buffer, timeout=0.5)
                     return
@@ -99,7 +103,8 @@ class OutputChannel:
 
     def close(self) -> None:
         self._closed.set()
-        generation = self._generation
+        with self._lock:
+            generation = self._generation
         if generation is not None:
             self._teardown(generation)
         supervisor = self._supervisor
@@ -229,6 +234,13 @@ class OutputChannel:
                     backoff = min(backoff * 2, restart_backoff_max_seconds)
             if new_generation is None:
                 return
-            self._generation = new_generation
+            with self._lock:
+                shutting_down = self._closed.is_set() or self._should_stop()
+                if not shutting_down:
+                    self._generation = new_generation
+            if shutting_down:
+                # close() ran while we were building; nobody else owns this one.
+                self._teardown(new_generation)
+                return
             # Next failure after a quick restart should back off further.
             backoff = min(backoff * 2, restart_backoff_max_seconds)

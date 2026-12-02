@@ -29,6 +29,9 @@ memory_log_interval_seconds = 30.0
 bytes_per_mebibyte = 1024 * 1024
 # No audio frames produced for this long means the decode side is wedged.
 pipeline_stall_timeout_seconds = 60.0
+# Must exceed the backend HTTP timeout so a slow /advance isn't abandoned
+# (and its song lost) by the caller before the request itself gives up.
+next_track_timeout_seconds = 15.0
 tracemalloc_frames = 25
 
 
@@ -113,7 +116,7 @@ async def stream_forever(
             get_next_track_from_rainwave(config.sid), loop
         )
         try:
-            track_info = future.result(timeout=2.0)
+            track_info = future.result(timeout=next_track_timeout_seconds)
             return track_info
         except Exception as e:
             future.cancel()

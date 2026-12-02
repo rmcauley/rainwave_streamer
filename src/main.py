@@ -52,17 +52,15 @@ async def main(argv: Sequence[str] | None = None) -> int:
     faulthandler.enable()
     faulthandler.register(signal.SIGUSR1, all_threads=True)
 
-    await cache.connect()
-
     logging.basicConfig(
         level=logging.ERROR if args.perftest else logging.DEBUG,
         format="%(asctime)s %(levelname)s %(message)s",
         handlers=[logging.StreamHandler(sys.stdout)],
     )
 
-    sid: int | None = args.sid
-    if sid is None:
-        raise Exception("sid argument must be provided")
+    await cache.connect()
+
+    sid: int = args.sid
     station_config = config.stations.get(sid)
     if station_config is None:
         raise Exception("No matching sid in config.py")

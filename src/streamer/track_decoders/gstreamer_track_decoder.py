@@ -9,6 +9,7 @@ from streamer.track_decoders.track_decoder import (
     TrackNoMoreFramesError,
     TrackOpenError,
 )
+from streamer.gst_utils import drain_bus_messages, message_poll_interval_buffers
 from streamer.stream_config import (
     sample_rate,
     channels,
@@ -20,7 +21,6 @@ import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import Gst
 
-message_poll_interval_buffers = 16
 decoder_buffer_target_ms = 250
 
 
@@ -193,19 +193,13 @@ class GstreamerTrackDecoder(TrackDecoder):
                 return
             self._pulls_since_poll = 0
 
-        message_types = Gst.MessageType.ERROR | Gst.MessageType.EOS
-        while True:
-            msg = bus.timed_pop_filtered(0, message_types)
-            if msg is None:
-                return
+        def on_error(description: str) -> None:
+            raise TrackDecodeError(self.path, f"GStreamer decode error: {description}")
 
-            if msg.type == Gst.MessageType.ERROR:
-                err, debug = msg.parse_error()
-                raise TrackDecodeError(
-                    self.path, f"GStreamer decode error: {err} (debug: {debug})"
-                )
-            if msg.type == Gst.MessageType.EOS:
-                self._eos = True
+        def on_eos() -> None:
+            self._eos = True
+
+        drain_bus_messages(bus, on_error, on_eos)
 
     def _get_resampled_and_gained_next_frames_from_track(self) -> Iterator[TrackFrame]:
         while True:

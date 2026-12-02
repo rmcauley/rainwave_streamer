@@ -3,6 +3,10 @@ Description=Rainwave Streamer (station %i)
 Wants=network.target
 Requires=rainwave-backend.service
 After=rainwave-backend.service
+# Each start asks the backend for a song, so a crash loop skips songs. Give up
+# after ~20 failed starts in 10 minutes rather than hammering /advance forever.
+StartLimitIntervalSec=600
+StartLimitBurst=20
 
 [Service]
 Type=simple
@@ -11,7 +15,7 @@ Group=www-data
 WorkingDirectory=/home/rainwave/streamer
 ExecStart=/home/rainwave/.local/bin/uv run python src/main.py --sid %i
 Restart=always
-RestartSec=5
+RestartSec=15
 
 [Install]
 WantedBy=multi-user.target

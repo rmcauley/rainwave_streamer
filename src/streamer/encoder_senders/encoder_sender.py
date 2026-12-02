@@ -8,15 +8,7 @@ from streamer.sinks.sink import (
 from streamer.stream_config import ShouldStopFn, StreamConfig, SupportedFormats
 
 
-class EncoderSenderError(Exception):
-    pass
-
-
 class EncoderSenderEncodeError(Exception):
-    pass
-
-
-class EncoderSenderSendError(Exception):
     pass
 
 

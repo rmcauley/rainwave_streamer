@@ -153,6 +153,7 @@ class AudioPipeline:
 
     def stream_tracks(self, first_track_info: TrackInfo) -> None:
         current_track: TrackDecoder | None = None
+        next_track: TrackDecoder | None = None
         perf_timer = time.monotonic()
         show_perf_timer = self._performance_test
         try:
@@ -196,6 +197,7 @@ class AudioPipeline:
 
                 finished_track = current_track
                 current_track = next_track
+                next_track = None
                 finished_track.close()
 
                 if show_perf_timer and self.track_change_counter > 100:
@@ -207,6 +209,8 @@ class AudioPipeline:
                 self.track_change_counter += 1
 
         finally:
+            if next_track is not None:
+                next_track.close()
             if current_track is not None:
                 current_track.close()
             self.close()

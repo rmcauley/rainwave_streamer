@@ -55,3 +55,4 @@ rainwave/pyvenv.cfg
 
 src/rainwave_streamer.egg-info
 src/config*.py
+!src/config.example.py

@@ -4,6 +4,11 @@ from typing import Any
 
 import gi
 
+from streamer.gst_utils import (
+    disable_tag_metadata,
+    drain_bus_messages,
+    message_poll_interval_buffers,
+)
 from streamer.sinks.sink import AudioSink, AudioSinkError
 from streamer.stream_config import (
     StreamConfig,
@@ -15,7 +20,6 @@ from streamer.stream_config import (
 gi.require_version("Gst", "1.0")
 from gi.repository import Gst
 
-message_poll_interval_buffers = 16
 sink_buffer_target_ms = 250
 
 
@@ -52,21 +56,6 @@ class GstreamerSink(AudioSink):
             )
         return element
 
-    def _disable_tag_metadata(self, element: Any) -> None:
-        """Disable any tag metadata on a GStreamer element.
-
-        As with the encoder, ``Gst.TagSetter`` is a ``Protocol`` and cannot be
-        used with ``isinstance`` after a recent GStreamer upgrade.  The
-        implementation now checks for the presence of the relevant
-        ``TagSetter`` methods and only proceeds if they exist.
-        """
-        if not (
-            hasattr(element, "reset_tags") and hasattr(element, "set_tag_merge_mode")
-        ):
-            return
-        # Keep only local (empty) tags so upstream metadata is never forwarded.
-        element.reset_tags()
-        element.set_tag_merge_mode(Gst.TagMergeMode.KEEP_ALL)
 
     def _format_caps(self) -> str:
         if self._format == "mp3":
@@ -114,7 +103,7 @@ class GstreamerSink(AudioSink):
         shout2send.set_property("protocol", "http")
         shout2send.set_property("sync", False)
         shout2send.set_property("send-title-info", False)
-        self._disable_tag_metadata(shout2send)
+        disable_tag_metadata(shout2send)
 
         pipeline.add(appsrc)
         pipeline.add(queue)
@@ -142,19 +131,15 @@ class GstreamerSink(AudioSink):
                 return
             self._pushes_since_poll = 0
 
-        message_types = Gst.MessageType.ERROR | Gst.MessageType.EOS
-        while True:
-            msg = bus.timed_pop_filtered(0, message_types)
-            if msg is None:
-                return
-            if msg.type == Gst.MessageType.ERROR:
-                err, debug = msg.parse_error()
-                raise AudioSinkError(
-                    f"GStreamer sink error for {self.mount_path}: {err} (debug: {debug})"
-                )
-            if msg.type == Gst.MessageType.EOS:
-                logging.info("GStreamer sink reached EOS for %s.", self.mount_path)
-                return
+        def on_error(description: str) -> None:
+            raise AudioSinkError(
+                f"GStreamer sink error for {self.mount_path}: {description}"
+            )
+
+        def on_eos() -> None:
+            logging.info("GStreamer sink reached EOS for %s.", self.mount_path)
+
+        drain_bus_messages(bus, on_error, on_eos)
 
     def send(self, data: Any) -> None:
         if data is None:
