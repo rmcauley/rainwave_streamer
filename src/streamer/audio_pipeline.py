@@ -2,7 +2,7 @@ import logging
 import time
 from collections import deque
 from threading import Lock
-from typing import Any, Iterator
+from typing import Any, Iterator, Literal
 
 import numpy as np
 
@@ -35,6 +35,15 @@ from gi.repository import Gst
 
 ahead_buffer_ms = 200
 ahead_buffer_seconds = ahead_buffer_ms / 1000
+# If the producer falls further behind realtime than this (slow backend,
+# slow decode), re-sync the clock instead of bursting to catch up. Kept well
+# under OutputChannel's queue capacity so a catch-up burst can't overflow it.
+max_catchup_seconds = 5.0
+
+# Which encoder produces the Ogg/Opus stream. "gstreamer" encodes in-process
+# and sends via libshout (paced, password not on any command line); "ffmpeg"
+# is the previous subprocess path, kept as a fallback.
+ogg_encoder_backend: Literal["gstreamer", "ffmpeg"] = "gstreamer"
 
 
 class AudioPipelineGracefulShutdownError(Exception):
@@ -57,7 +66,11 @@ class AudioPipeline:
         performance_test: bool,
     ) -> None:
         self._config = config
-        self._realtime_start = time.monotonic()
+        # One continuous pacing clock for the whole stream. It must NOT be
+        # reset per track: each reset let us run another ahead_buffer_ms
+        # ahead, and libshout (which paces at realtime) fell further behind
+        # every song until the output queue overflowed and dropped audio.
+        self._realtime_start: float | None = None
         self._realtime_samples_sent = 0
         self._outputs: list[OutputChannel] = []
         # Updated whenever audio moves; stream_forever uses it as a watchdog.
@@ -83,8 +96,18 @@ class AudioPipeline:
                 ),
                 OutputChannel(
                     "ogg",
-                    lambda: FfmpegSubprocessEncoderSender(
-                        config, "ogg", server_connector, should_stop
+                    (
+                        (
+                            lambda: GstreamerEncoderSender(
+                                config, "ogg", server_connector, should_stop
+                            )
+                        )
+                        if ogg_encoder_backend == "gstreamer"
+                        else (
+                            lambda: FfmpegSubprocessEncoderSender(
+                                config, "ogg", server_connector, should_stop
+                            )
+                        )
                     ),
                     should_stop,
                     block_when_full=performance_test,
@@ -166,9 +189,6 @@ class AudioPipeline:
                 raise
 
             while True:
-                self._realtime_start = time.monotonic()
-                self._realtime_samples_sent = 0
-
                 try:
                     for frame in current_track.get_frames():
                         self._encode_frame(frame, realtime_wait=True)
@@ -406,9 +426,22 @@ class AudioPipeline:
     def _realtime_wait(self, samples_count: int) -> None:
         if samples_count <= 0:
             return
+        now = time.monotonic()
+        if self._realtime_start is None:
+            self._realtime_start = now
         self._realtime_samples_sent += samples_count
         target_elapsed = self._realtime_samples_sent / sample_rate
-        elapsed = time.monotonic() - self._realtime_start
+        elapsed = now - self._realtime_start
+
+        behind_seconds = elapsed - target_elapsed
+        if behind_seconds > max_catchup_seconds:
+            logging.warning(
+                "Audio fell %.1fs behind realtime; re-syncing pacing clock.",
+                behind_seconds,
+            )
+            self._realtime_start = now - target_elapsed
+            elapsed = target_elapsed
+
         sleep_time = target_elapsed - elapsed - ahead_buffer_seconds
         if sleep_time > 0:
             time.sleep(sleep_time)

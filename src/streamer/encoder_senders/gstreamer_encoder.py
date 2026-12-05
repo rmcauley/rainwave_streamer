@@ -17,6 +17,7 @@ from streamer.stream_config import (
     StreamConfig,
     SupportedFormats,
     mp3_bitrate_approx,
+    opus_bitrate_approx,
     channels,
     sample_rate,
 )
@@ -27,6 +28,7 @@ gi.require_version("Gst", "1.0")
 from gi.repository import Gst
 
 encoder_buffer_target_ms = 250
+bytes_per_sample = channels * 4  # interleaved F32LE
 
 
 class GstreamerEncoderSender(EncoderSender):
@@ -41,6 +43,7 @@ class GstreamerEncoderSender(EncoderSender):
     _worker_error_lock: Lock
     _encode_pushes_since_poll: int
     _appsink_pulls_since_poll: int
+    _samples_pushed: int
 
     def __init__(
         self,
@@ -49,9 +52,9 @@ class GstreamerEncoderSender(EncoderSender):
         connector: AudioSinkConstructor,
         should_stop: ShouldStopFn,
     ) -> None:
-        if format != "mp3":
+        if format not in ("mp3", "ogg"):
             raise EncoderSenderEncodeError(
-                f"GstreamerEncoderSender only encodes mp3, not {format}."
+                f"GstreamerEncoderSender cannot encode {format}."
             )
         super().__init__(config, format, connector, should_stop)
         self._closed = False
@@ -60,6 +63,7 @@ class GstreamerEncoderSender(EncoderSender):
         self._worker_error_lock = Lock()
         self._encode_pushes_since_poll = 0
         self._appsink_pulls_since_poll = 0
+        self._samples_pushed = 0
 
         try:
             Gst.init(None)
@@ -100,7 +104,24 @@ class GstreamerEncoderSender(EncoderSender):
         if int(pcm_buffer.get_size()) <= 0:
             return
 
-        flow = self._appsrc.emit("push-buffer", pcm_buffer)
+        # Stamp a private copy with sample-accurate timestamps. The same PCM
+        # buffer is shared with the other output's thread, so we must not
+        # modify it, and wall-clock timestamps (do-timestamp) would jitter
+        # with our 200ms-ahead pacing and make the encoder/muxer see gaps.
+        size = int(pcm_buffer.get_size())
+        sample_count = size // bytes_per_sample
+        buffer = pcm_buffer.copy_region(Gst.BufferCopyFlags.MEMORY, 0, size)
+        if buffer is None:
+            raise EncoderSenderEncodeError("Failed to copy PCM buffer for encoding.")
+        start = self._samples_pushed
+        self._samples_pushed += sample_count
+        buffer.pts = Gst.util_uint64_scale_int(start, Gst.SECOND, sample_rate)
+        buffer.duration = (
+            Gst.util_uint64_scale_int(self._samples_pushed, Gst.SECOND, sample_rate)
+            - buffer.pts
+        )
+
+        flow = self._appsrc.emit("push-buffer", buffer)
         if flow != Gst.FlowReturn.OK:
             self._poll_gst_messages(force=True)
             raise EncoderSenderEncodeError(
@@ -164,7 +185,8 @@ class GstreamerEncoderSender(EncoderSender):
         )
         raw_bytes_per_second = sample_rate * channels * 4
         encoder_buffer_target_seconds = encoder_buffer_target_ms / 1000.0
-        encoded_bytes_per_second = int((mp3_bitrate_approx * 1000) / 8)
+        encoded_kbps = mp3_bitrate_approx if format == "mp3" else opus_bitrate_approx
+        encoded_bytes_per_second = int((encoded_kbps * 1000) / 8)
         encoded_max_bytes = max(
             2048, int(encoded_bytes_per_second * encoder_buffer_target_seconds)
         )
@@ -172,7 +194,8 @@ class GstreamerEncoderSender(EncoderSender):
         appsrc.set_property("is-live", True)
         appsrc.set_property("format", Gst.Format.TIME)
         appsrc.set_property("block", True)
-        appsrc.set_property("do-timestamp", True)
+        # Timestamps are set per buffer in encode_and_send.
+        appsrc.set_property("do-timestamp", False)
         appsrc.set_property(
             "max-bytes", int(raw_bytes_per_second * encoder_buffer_target_seconds)
         )
@@ -187,19 +210,48 @@ class GstreamerEncoderSender(EncoderSender):
         pipeline.add(audioconvert)
         pipeline.add(appsink)
 
-        encoder = self._make_gst_element("lamemp3enc", "encoder")
-        disable_tag_metadata(encoder)
-        encoder.set_property("target", "quality")
-        encoder.set_property("quality", 7.0)
-        encoder.set_property("bitrate", mp3_bitrate_approx)
-        pipeline.add(encoder)
-
         if not appsrc.link(audioconvert):
             raise EncoderSenderEncodeError("Failed to link appsrc -> audioconvert.")
+
+        if format == "mp3":
+            encoder = self._make_gst_element("lamemp3enc", "encoder")
+            disable_tag_metadata(encoder)
+            # VBR (lamemp3enc's default target) at LAME -V6.5: averages roughly
+            # 100-120 kbps on music, mostly under 128 for mobile listeners.
+            # Output sample rate is left to LAME.
+            encoder.set_property("quality", 6.5)
+            pipeline.add(encoder)
+
+            if not audioconvert.link(encoder):
+                raise EncoderSenderEncodeError(
+                    "Failed to link audioconvert -> lamemp3enc."
+                )
+            if not encoder.link(appsink):
+                raise EncoderSenderEncodeError("Failed to link lamemp3enc -> appsink.")
+            return pipeline
+
+        # Ogg/Opus, matching the ffmpeg encoder's settings: 112k VBR, 20ms
+        # frames, full band, max complexity.
+        encoder = self._make_gst_element("opusenc", "encoder")
+        muxer = self._make_gst_element("oggmux", "mux")
+        disable_tag_metadata(encoder)
+        disable_tag_metadata(muxer)
+        muxer.set_property("skeleton", False)
+        encoder.set_property("bitrate-type", "vbr")
+        encoder.set_property("bitrate", opus_bitrate_approx * 1000)
+        encoder.set_property("audio-type", "generic")
+        encoder.set_property("frame-size", "20")
+        encoder.set_property("complexity", 10)
+        encoder.set_property("bandwidth", "fullband")
+        pipeline.add(encoder)
+        pipeline.add(muxer)
+
         if not audioconvert.link(encoder):
-            raise EncoderSenderEncodeError("Failed to link audioconvert -> lamemp3enc.")
-        if not encoder.link(appsink):
-            raise EncoderSenderEncodeError("Failed to link lamemp3enc -> appsink.")
+            raise EncoderSenderEncodeError("Failed to link audioconvert -> opusenc.")
+        if not encoder.link(muxer):
+            raise EncoderSenderEncodeError("Failed to link opusenc -> oggmux.")
+        if not muxer.link(appsink):
+            raise EncoderSenderEncodeError("Failed to link oggmux -> appsink.")
         return pipeline
 
     def _get_required_element(self, name: str) -> Any:
